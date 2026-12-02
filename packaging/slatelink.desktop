@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SlateLink
+Name[zh_CN]=SlateLink 副屏连接
+Comment=USB and tailnet second-screen receiver
+Comment[zh_CN]=连接有线或 Tailnet 副屏
+Exec=slatelink ui
+Icon=video-display
+Terminal=false
+Categories=Network;RemoteAccess;

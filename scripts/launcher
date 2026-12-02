@@ -1,0 +1,168 @@
+#!/usr/bin/python3
+"""Tablet session launcher for the installed SlateLink binary."""
+import json
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+
+def main(binary):
+    root = tk.Tk()
+    root.title("SlateLink · 副屏连接")
+    root.geometry("680x530")
+    root.minsize(480, 440)
+    panel = ttk.Frame(root, padding=20)
+    panel.pack(fill="both", expand=True)
+    panel.columnconfigure(1, weight=1)
+    panel.rowconfigure(8, weight=1)
+    platform = tk.StringVar(value="Windows / Mac")
+    path = tk.StringVar(value="USB 有线")
+    target = tk.StringVar()
+    interface = tk.StringVar(value="usb0")
+    key = tk.StringVar()
+    extended = tk.BooleanVar(value=True)
+    port = tk.StringVar()
+    status = tk.StringVar(value="就绪")
+    try:
+        interface.set(json.loads(Path("/run/slatelink-usb.json").read_text())["iface"])
+    except (OSError, ValueError, KeyError):
+        pass
+    opts = {"sticky":"ew", "padx":4, "pady":5}
+
+    def row(label, widget, i):
+        title = ttk.Label(panel, text=label)
+        title.grid(row=i, column=0, **opts)
+        widget.grid(row=i, column=1, columnspan=2, **opts)
+        return title, widget
+
+    def select(var, values):
+        return ttk.Combobox(panel, textvariable=var, values=values, state="readonly", font=("sans", 12))
+
+    row("信号源", select(platform, ["Windows / Mac", "Android", "iPhone / iPad", "HDMI 采集卡"]), 0)
+    route = row("连接", select(path, ["USB 有线", "Tailnet"]), 1)
+    endpoint = row("主机 IPv4", ttk.Entry(panel,textvariable=target), 2)
+    adapter = row("平板网卡", ttk.Entry(panel,textvariable=interface), 3)
+    adb = row("ADB 连接端口", ttk.Entry(panel,textvariable=port), 4)
+    secondary = ttk.Checkbutton(panel,text="创建 Android 虚拟显示器",variable=extended)
+    secondary.grid(row=5,column=1,**opts)
+    keyline = ttk.Frame(panel)
+    ttk.Entry(keyline,textvariable=key).pack(side="left",fill="x",expand=True)
+    def choose_key():
+        name = filedialog.askopenfilename(title="选择 SRT 密钥文件")
+        if name:
+            key.set(name)
+    ttk.Button(keyline,text="选择…",command=choose_key).pack(side="right")
+    key_widgets = row("SRT 密钥文件",keyline,5)
+    actions = ttk.Frame(panel)
+    actions.grid(row=6,column=0,columnspan=3,**opts)
+    ttk.Label(panel,textvariable=status).grid(row=7,column=0,columnspan=3,**opts)
+    log = tk.Text(panel,height=5,wrap="word",state="disabled")
+    log.grid(row=8,column=0,columnspan=3,**opts)
+    events = queue.SimpleQueue()
+    child = None
+
+    def show(widgets, visible):
+        for w in widgets:
+            if visible:
+                w.grid()
+            else:
+                w.grid_remove()
+
+    def refresh(*_):
+        source = platform.get()
+        desktop, android, ios, uvc = [source==v for v in ["Windows / Mac", "Android", "iPhone / iPad", "HDMI 采集卡"]]
+        tail = path.get()=="Tailnet"
+        show(route, not uvc)
+        show(endpoint, not ios)
+        endpoint[0].configure(text="采集设备" if uvc else "Tailnet 设备" if tail else "USB 序列号（可空）" if android else "主机 IPv4")
+        show(adapter, (desktop or ios) and not tail)
+        show(adb, android and tail)
+        show((secondary,), android)
+        show(key_widgets, ios)
+        pair.configure(state="normal" if desktop and child is None else "disabled")
+
+    def source_changed(*_):
+        target.set("/dev/video0" if platform.get()=="HDMI 采集卡" else "")
+        refresh()
+
+    def start(pairing=False):
+        nonlocal child
+        if child is not None:
+            return
+        source, host, tail = platform.get(), target.get().strip(), path.get()=="Tailnet"
+        net = ["--tailnet"] if tail else ["--iface",interface.get().strip()]
+        if source=="Windows / Mac":
+            args = ["pair" if pairing else "desktop",host,*net]
+            if not host:
+                status.set("请填写主机 IPv4 或 Tailnet 节点名")
+                return
+        elif source=="Android":
+            args = ["android"]
+            if tail:
+                args.extend(["--tail-peer",host,"--port",port.get().strip()])
+            elif host:
+                args.extend(["--serial",host])
+            if extended.get():
+                args.append("--extend")
+        elif source=="iPhone / iPad":
+            args = ["ios",*net,"--key-file",key.get()]
+        else:
+            args = ["capture","--device",host]
+        try:
+            child = subprocess.Popen([binary,*args],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,text=True,errors="replace",bufsize=1)
+        except OSError as exc:
+            status.set(str(exc))
+            return
+        def read(process):
+            for line in process.stdout:
+                events.put(line.rstrip())
+            process.stdout.close()
+        threading.Thread(target=read,args=(child,),daemon=True).start()
+        status.set("配对中" if pairing else "连接中 · 可从播放窗口退出")
+        connect.configure(state="disabled")
+        stop.configure(state="normal")
+        refresh()
+
+    def disconnect():
+        if child is not None and child.poll() is None:
+            child.terminate()
+
+    def poll():
+        nonlocal child
+        while not events.empty():
+            line=events.get()
+            log.configure(state="normal")
+            log.insert("end",line+"\n")
+            if int(log.index("end-1c").split(".")[0])>200:
+                log.delete("1.0","2.0")
+            log.see("end")
+            log.configure(state="disabled")
+        if child is not None and child.poll() is not None:
+            code=child.returncode
+            status.set("会话已结束" if code in (0,-15) else f"连接结束（返回码 {code}），请查看日志")
+            child=None
+            connect.configure(state="normal")
+            stop.configure(state="disabled")
+            refresh()
+        root.after(100,poll)
+
+    connect = ttk.Button(actions,text="连接",command=start)
+    pair = ttk.Button(actions,text="主机配对",command=lambda:start(True))
+    stop = ttk.Button(actions,text="断开",command=disconnect,state="disabled")
+    for b in (connect,pair,stop):
+        b.pack(side="left",padx=4,ipady=5)
+    platform.trace_add("write",source_changed)
+    path.trace_add("write",refresh)
+    refresh()
+    root.protocol("WM_DELETE_WINDOW",lambda:(disconnect(),root.destroy()))
+    poll()
+    root.mainloop()
+
+
+if __name__=="__main__":
+    main(sys.argv[1])

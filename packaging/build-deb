@@ -1,0 +1,31 @@
+#!/bin/sh
+# Usage: packaging/build-deb arm64 path/to/slatelink output-directory
+set -eu
+umask 022
+arch=${1:?Debian architecture}
+binary=${2:?Compiled Linux binary}
+out=${3:?Output directory}
+case "$arch" in arm64|amd64) ;; *) exit 2 ;; esac
+src=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+stage=$(mktemp -d)
+chmod 755 "$stage"
+trap 'rm -rf -- "$stage"' EXIT
+install -Dm755 "$binary" "$stage/usr/bin/slatelink"
+install -Dm755 "$src/scripts/usb-gadget" "$stage/usr/sbin/slatelink-usb"
+install -Dm644 "$src/packaging/slatelink.desktop" "$stage/usr/share/applications/slatelink.desktop"
+install -Dm644 "$src/README.md" "$stage/usr/share/doc/slatelink/README.zh-CN.md"
+mkdir -p "$stage/DEBIAN" "$out"
+cat > "$stage/DEBIAN/control" <<EOF
+Package: slatelink
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: $arch
+Maintainer: SlateLink contributors <slatelink@localhost>
+Depends: python3, python3-tk, iproute2
+Suggests: ffmpeg, adb, scrcpy, v4l-utils, flatpak, openssh-client, acl, kmod, openssl
+Description: USB and tailnet second-screen receiver for Ubuntu tablets
+ Rust streaming launcher and local screen/input agent, with optional
+ USB network and HID gadget support.
+EOF
+dpkg-deb --root-owner-group --build "$stage" "$out/slatelink_0.1.0_$arch.deb"

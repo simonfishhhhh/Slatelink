@@ -1,0 +1,174 @@
+#!/usr/bin/python3
+"""Screen capture and pointer input through a user-approved desktop portal session."""
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+try:
+    import gi
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import Gio, GLib, Gst, GstVideo
+    from PIL import Image
+except (ImportError, ValueError) as exc:
+    sys.exit(f"Wayland 依赖未就绪，请参阅 README 的 Wayland 安装步骤。{exc}")
+
+BUS = "org.freedesktop.portal.Desktop"
+PATH = "/org/freedesktop/portal/desktop"
+REMOTE = "org.freedesktop.portal.RemoteDesktop"
+CAST = "org.freedesktop.portal.ScreenCast"
+FLAGS = Gio.DBusCallFlags.NONE
+
+
+class Portal:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.session = None
+        self.pipeline = None
+        self.fd = None
+        self.closed = False
+
+    def request(self, interface, method, signature, args, options):
+        token = "slate" + uuid.uuid4().hex
+        sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        path = f"{PATH}/request/{sender}/{token}"
+        loop = GLib.MainLoop()
+        responses = []
+        def respond(_bus, _sender, _path, _iface, _signal, parameters):
+            responses.append(parameters.unpack())
+            loop.quit()
+        sub = self.bus.signal_subscribe(BUS, "org.freedesktop.portal.Request", "Response", path,
+                                        None, Gio.DBusSignalFlags.NONE, respond)
+        try:
+            options["handle_token"] = GLib.Variant("s", token)
+            self.bus.call_sync(BUS, PATH, interface, method, GLib.Variant(signature, (*args, options)),
+                               None, FLAGS, 10000, None)
+            loop.run()
+        finally:
+            self.bus.signal_unsubscribe(sub)
+        code, result = responses[0]
+        if code:
+            raise RuntimeError(f"{method} 被取消或拒绝 ({code})")
+        return result
+
+    def open(self):
+        Gst.init(None)
+        result = self.request(REMOTE, "CreateSession", "(a{sv})", (), {
+            "session_handle_token": GLib.Variant("s", "slate" + uuid.uuid4().hex)})
+        self.session = result["session_handle"]
+        self.bus.signal_subscribe(BUS, "org.freedesktop.portal.Session", "Closed", self.session,
+                                  None, Gio.DBusSignalFlags.NONE, lambda *_: setattr(self, "closed", True))
+        self.request(REMOTE, "SelectDevices", "(oa{sv})", (self.session,), {"types": GLib.Variant("u", 2)})
+        self.request(CAST, "SelectSources", "(oa{sv})", (self.session,), {
+            "types": GLib.Variant("u", 1), "multiple": GLib.Variant("b", False)})
+        result = self.request(REMOTE, "Start", "(osa{sv})", (self.session, ""), {})
+        if not result.get("streams") or not result.get("devices", 0) & 2:
+            raise RuntimeError("需要选择一个屏幕并允许指针控制")
+        self.node, props = result["streams"][0]
+        self.logical_size = props.get("logical_size", props.get("size"))
+        reply, fds = self.bus.call_with_unix_fd_list_sync(BUS, PATH, CAST, "OpenPipeWireRemote",
+            GLib.Variant("(oa{sv})", (self.session, {})), None, FLAGS, 10000, None, None)
+        self.fd = fds.get(reply.unpack()[0])
+        self.pipeline = Gst.parse_launch("pipewiresrc name=source ! queue max-size-buffers=1 leaky=downstream "
+            "! videoconvert ! video/x-raw,format=RGB ! appsink name=sink max-buffers=1 drop=true sync=false")
+        source = self.pipeline.get_by_name("source")
+        source.set_property("fd", self.fd)
+        source.set_property("path", str(self.node))
+        self.sink = self.pipeline.get_by_name("sink")
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def close(self):
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+        if self.fd is not None:
+            os.close(self.fd)
+        if self.session and not self.closed:
+            self.bus.call_sync(BUS, self.session, "org.freedesktop.portal.Session", "Close",
+                               None, None, FLAGS, 5000, None)
+
+    def sample(self):
+        deadline = time.monotonic() + 4
+        ctx = GLib.MainContext.default()
+        while time.monotonic() < deadline:
+            while ctx.pending():
+                ctx.iteration(False)
+            if self.closed:
+                raise RuntimeError("屏幕共享会话已结束")
+            msg = self.pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            if msg:
+                raise RuntimeError(str(msg.parse_error()[0]) if msg.type == Gst.MessageType.ERROR else "PipeWire 流已结束")
+            sample = self.sink.get_property("last-sample")
+            if sample is not None:
+                return sample
+            time.sleep(.02)
+        raise RuntimeError("PipeWire 尚未提供画面")
+
+    def pointer(self, method, signature, *args):
+        self.bus.call_sync(BUS, PATH, REMOTE, method, GLib.Variant(signature, (self.session, {}, *args)),
+                           None, FLAGS, 2000, None)
+
+    def dispatch(self, request):
+        sample = self.sample()
+        caps = sample.get_caps()
+        info = GstVideo.VideoInfo.new_from_caps(caps)
+        w, h = info.width, info.height
+        op = request["op"]
+        if op == "info":
+            return {"width": w, "height": h, "coordinate_space": "portal-stream-pixels", "backend": "Wayland"}
+        if op == "frame":
+            buf = sample.get_buffer()
+            meta = GstVideo.buffer_get_video_meta(buf)
+            stride = meta.stride[0] if meta else info.stride[0]
+            offset = meta.offset[0] if meta else info.offset[0]
+            raw = buf.extract_dup(offset, buf.get_size() - offset)
+            out = io.BytesIO()
+            Image.frombytes("RGB", (w,h), raw, "raw", "RGB", stride).save(out, "PNG", compress_level=1)
+            return {"width": w, "height": h, "mime": "image/png", "data": base64.b64encode(out.getvalue()).decode()}
+        if op == "click":
+            x, y = request["x"], request["y"]
+            if type(x) is not int or type(y) is not int or not (0 <= x < w and 0 <= y < h):
+                raise ValueError("点击坐标在屏幕范围之外")
+            if not self.logical_size:
+                raise RuntimeError("合成器未提供逻辑屏幕尺寸，无法准确映射点击")
+            lw, lh = self.logical_size
+            self.pointer("NotifyPointerMotionAbsolute", "(oa{sv}udd)", self.node, (x+.5)*lw/w, (y+.5)*lh/h)
+            self.pointer("NotifyPointerButton", "(oa{sv}iu)", 272, 1)
+            self.pointer("NotifyPointerButton", "(oa{sv}iu)", 272, 0)
+            return {}
+        raise ValueError("未知操作")
+
+
+def main():
+    op = sys.argv[1]
+    portal = Portal()
+    try:
+        portal.open()
+        if op == "serve":
+            for line in sys.stdin:
+                identifier = None
+                try:
+                    req = json.loads(line)
+                    identifier = req.get("id")
+                    reply = {"ok": True, "result": portal.dispatch(req)}
+                except (ValueError, RuntimeError, KeyError, GLib.Error, TypeError, AttributeError) as exc:
+                    reply = {"ok": False, "error": str(exc)}
+                print(json.dumps({"id": identifier, **reply}), flush=True)
+        elif op == "frame":
+            Path(sys.argv[2]).write_bytes(base64.b64decode(portal.dispatch({"op": op})["data"]))
+        elif op == "click":
+            portal.dispatch({"op": op, "x": int(sys.argv[2]), "y": int(sys.argv[3])})
+        else:
+            print(json.dumps(portal.dispatch({"op": op})))
+    finally:
+        portal.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.exit(str(exc))
